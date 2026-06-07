@@ -1,0 +1,83 @@
+name: RestoManager CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Continuous Integration (CI)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: Build & Check Backend
+      run: |
+        cd backend
+        npm ci
+
+    - name: Build & Check Frontend
+      run: |
+        cd frontend
+        npm ci
+        npm run build
+
+  deploy:
+    name: Continuous Deployment (CD)
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    # We check if AWS credentials are set up before running deployment tasks
+    - name: Check AWS Secrets Configuration
+      id: check-secrets
+      run: |
+        if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ]; then
+          echo "AWS_SECRETS_CONFIGURED=false" >> $GITHUB_ENV
+          echo "::warning::AWS Credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY) are not configured in GitHub Secrets. Skipping deployment."
+        else
+          echo "AWS_SECRETS_CONFIGURED=true" >> $GITHUB_ENV
+        fi
+
+    - name: Configure AWS Credentials
+      if: env.AWS_SECRETS_CONFIGURED == 'true'
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+
+    # 1. Deploy Frontend to AWS S3 (Static Hosting)
+    - name: Deploy Frontend to S3
+      if: env.AWS_SECRETS_CONFIGURED == 'true'
+      run: |
+        cd frontend
+        npm ci
+        npm run build
+        aws s3 sync dist/ s3://${{ secrets.AWS_S3_BUCKET_NAME }} --delete
+
+    # 2. Deploy Backend to AWS Elastic Beanstalk
+    - name: Deploy Backend to Elastic Beanstalk
+      if: env.AWS_SECRETS_CONFIGURED == 'true'
+      run: |
+        cd backend
+        # Package code excluding node_modules and configurations
+        zip -r deploy.zip . -x "node_modules/*"
+        # Upload zip package and deploy to environment
+        aws s3 cp deploy.zip s3://${{ secrets.AWS_S3_BUCKET_NAME }}/backend-builds/deploy-${{ github.sha }}.zip
+        aws elasticbeanstalk create-application-version --application-name "${{ secrets.AWS_EB_APP_NAME }}" --version-label "v-${{ github.sha }}" --source-bundle S3Bucket="${{ secrets.AWS_S3_BUCKET_NAME }}",S3Key="backend-builds/deploy-${{ github.sha }}.zip"
+        aws elasticbeanstalk update-environment --environment-name "${{ secrets.AWS_EB_ENV_NAME }}" --version-label "v-${{ github.sha }}"
